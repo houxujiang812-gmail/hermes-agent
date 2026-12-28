@@ -211,6 +211,7 @@ export const zhOverrides = {
       gatewayConnectionLost: '与网关的连接已断开',
       gatewayConnectionLostDetail: 'Still retrying in the background. You can keep reading and drafting — open Gateway settings if this persists.',
       gatewaySignInRequired: '需要登录网关',
+      machineSignedOut: machine => `已从 ${machine} 退出登录`,
       ipcBridgeUnavailable: '桌面 IPC 桥不可用。'
     },
     causes: {
@@ -2070,6 +2071,7 @@ export const zhOverrides = {
     },
     providers: {
       connectAccount: '连接账号',
+      signInCheckFailed: '无法检查此登录状态',
       haveApiKey: '改用 API 密钥？',
       intro: '使用订阅登录，无需复制 API 密钥。Hermes 会在应用中为你完成浏览器登录。',
       connected: '已连接',

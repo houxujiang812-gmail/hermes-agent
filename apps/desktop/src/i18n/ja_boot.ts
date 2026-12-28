@@ -33,6 +33,7 @@ export const jaBoot = {
       gatewayConnectionLostDetail:
         'Still retrying in the background. You can keep reading and drafting — open Gateway settings if this persists.',
       gatewaySignInRequired: 'ゲートウェイへのサインインが必要です',
+      machineSignedOut: machine => `${machine} からサインアウトしました`,
       ipcBridgeUnavailable: 'デスクトップ IPC ブリッジが利用できません。'
     },
     causes: {

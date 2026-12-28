@@ -31,6 +31,7 @@ export const ruBoot = {
       desktopBootFailed: 'Не удалось запустить приложение',
       gatewayConnectionLost: 'Соединение с шлюзом потеряно',
       gatewaySignInRequired: 'Требуется вход в шлюз',
+      machineSignedOut: machine => `Вы вышли из системы на ${machine}`,
       ipcBridgeUnavailable: 'IPC-мост приложения недоступен.'
     },
     causes: {

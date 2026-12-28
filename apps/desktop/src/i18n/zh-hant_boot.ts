@@ -35,6 +35,7 @@ export const zhHantBoot = {
       gatewayConnectionLostDetail:
         'Still retrying in the background. You can keep reading and drafting — open Gateway settings if this persists.',
       gatewaySignInRequired: '需要閘道登入',
+      machineSignedOut: machine => `已從 ${machine} 登出`,
       ipcBridgeUnavailable: '桌面 IPC 橋接器不可用。'
     },
     causes: {
@@ -371,6 +372,7 @@ export const zhHantBoot = {
     pasteAuthCode: '貼上授權碼或回呼 URL',
     reopenAuthPage: '重新開啟授權頁面',
     waitingAuthorize: '等待您授權...',
+    runOnMachine: machine => `請在 ${machine} 上執行，而不是在這台電腦上。`,
     externalPending: provider => `${provider} 透過自己的 CLI 登入。請在終端機執行此指令，然後回來選擇「我已登入」：`,
     qwenOAuthDiscontinued:
       'Qwen OAuth 登入已停用。請在終端機執行此指令，選擇使用 API 金鑰的 Qwen 提供者，然後回來選擇「我已登入」：',
