@@ -135,3 +135,97 @@ def test_a_command_with_too_many_pieces_is_masked_whole(command, monkeypatch):
     # Counted, not timed: without a bound the first two mask over 10 million characters.
     assert sum(masked) < 1_500_000
     assert shown == redact_approval_display(command, force=True)
+
+
+@pytest.mark.parametrize("command", [
+    # ``KEY=`` is an empty value: the words after it are the command that runs, not a value, so
+    # masking one of them hid the program from the approval card (#179755).
+    "API_KEY= rm -rf build", "DB_PASSWORD= rm -rf build", "API_KEY=\nrm -rf build",
+    "API_KEY=\n  rm -rf build", "API_KEY= \nrm -rf build", "API_KEY='' rm -rf build",
+    'API_KEY="" rm -rf build', "API_KEY= ./deploy.sh --prod", "API_KEY= ./deploy_v2.sh",
+    "DB_PASSWORD= './deploy.sh'", "API_KEY= 'rm'; ls", 'API_KEY= "./deploy.sh"',
+    "DB_PASSWORD= /usr/local/bin/deploy_v2.sh",
+])
+def test_an_empty_assignment_keeps_the_program_visible(command):
+    assert redact_approval_display(command, force=True, is_command=True) == command
+
+
+@pytest.mark.parametrize("text, shown", [
+    # Only the shell reading ends the value at a space; logs and chat text keep masking it.
+    (f"DB_PASSWORD= {S}", "DB_PASSWORD= ***"),
+    (f"API_KEY=\n  {S}", "API_KEY=***"),
+    ("DB_PASSWORD= correct horse battery", "DB_PASSWORD=*** horse battery"),
+])
+def test_plain_text_after_a_space_still_masks_the_value(text, shown):
+    assert redact_approval_display(text, force=True) == shown
+
+
+@pytest.mark.parametrize("command", ["API_KEY = s3cr3tvalue", "API_KEY =value", "API_KEY=s3cr3tvalue"])
+def test_a_value_after_the_equals_sign_is_still_hidden(command):
+    assert redact_approval_display(command, force=True, is_command=True) == "API_KEY=***"
+
+
+@pytest.mark.parametrize("command, shown", [
+    # A value on the next line is read only when that line holds nothing else; a command does. Space
+    # around the break does not make it a command.
+    ("API_KEY=\nAbCd1234EfGh5678Zz", "API_KEY=***"),
+    ("DB_PASSWORD=\nCorrectHorse9Battery", "DB_PASSWORD=***"),
+    ("API_KEY=\n  AbCd1234EfGh5678Zz", "API_KEY=***"),
+    ("API_KEY= \nAbCd1234EfGh5678Zz", "API_KEY=***"),
+    ("API_KEY=\n  AbCd1234EfGh5678Zz  ", "API_KEY=***  "),
+    ("DB_PASSWORD=\n  CorrectHorse9Battery", "DB_PASSWORD=***"),
+])
+def test_a_secret_pasted_below_an_empty_key_is_still_hidden(command, shown):
+    assert redact_approval_display(command, force=True, is_command=True) == shown
+
+
+@pytest.mark.parametrize("command, shown", [
+    # A here-document body is the file's content, not the command's own words: it is masked as config,
+    # where ``password= value`` is an assignment again (#179755).
+    ("cat <<'EOF' > config.toml\npassword= \"hunter 2 horse\"\nEOF",
+     "cat <<'EOF' > config.toml\npassword= \"***\"\nEOF"),
+    ('cat <<"EOF" > config.toml\nserver.password = "hunter 2 horse"\nEOF',
+     'cat <<"EOF" > config.toml\nserver.password = "***"\nEOF'),
+    ("cat <<-EOF > config.toml\n\tapi_key= \"s3cr3t value\"\n\tEOF",
+     "cat <<-EOF > config.toml\n\tapi_key= \"***\"\n\tEOF"),
+    # The command around the body still reads as shell, so its empty assignment keeps the program.
+    ("API_KEY= rm -rf build; cat <<EOF > x\ndb_password= \"s3cr3t value\"\nEOF",
+     "API_KEY= rm -rf build; cat <<EOF > x\ndb_password= \"***\"\nEOF"),
+    # Nothing secret in the body: unchanged.
+    ("cat <<EOF > notes.txt\nplain words here\nEOF", "cat <<EOF > notes.txt\nplain words here\nEOF"),
+])
+def test_a_here_document_body_is_masked_as_config(command, shown):
+    assert redact_approval_display(command, force=True, is_command=True) == shown
+
+
+@pytest.mark.parametrize("command, shown", [
+    # The body is masked once, whatever the pipeline or the operators around it.
+    ("cat <<'EOF' | tee $(mktemp)\npassword= \"hunter 2 horse\"\nEOF",
+     "cat <<'EOF' | tee $(mktemp)\npassword= \"***\"\nEOF"),
+    ("cat <<'EOF' > config.toml && echo ok\npassword= \"hunter 2 horse; drop\"\nEOF",
+     "cat <<'EOF' > config.toml && echo ok\npassword= \"***\"\nEOF"),
+    ("cat <<'EOF' > x\nline1\nEOF\ncat <<'EOF' > y\npassword= \"hunter 2 horse\"\nEOF",
+     "cat <<'EOF' > x\nline1\nEOF\ncat <<'EOF' > y\npassword= \"***\"\nEOF"),
+    # A body inside ``$(…)\`` belongs to that substitution's command, not to the outer one.
+    ("x=$(cat <<'EOF'\npassword= \"hunter 2 horse\"\nEOF\n)",
+     "x=$(cat <<'EOF'\npassword= \"***\"\nEOF\n)"),
+    # Masked once, so a JSON value keeps its head/tail shape instead of collapsing to ``***``.
+    ('cat <<\'EOF\' > c.json\n"token": "SuperSecretToken1234567890"\nEOF',
+     'cat <<\'EOF\' > c.json\n"token": "SuperS...7890"\nEOF'),
+    # A standalone quoted argument is data: the config reading masks an assignment inside it.
+    ("printf '%s\\n' 'API_KEY= AbCd1234EfGh5678Zz' > .env",
+     "printf '%s\\n' 'API_KEY=*** > .env"),
+])
+def test_plain_spans_are_masked_once(command, shown):
+    assert redact_approval_display(command, force=True, is_command=True) == shown
+
+
+@pytest.mark.parametrize("command", [
+    # A quoted value the command assigns stays in the command's own words, so it is masked.
+    'DB_PASSWORD="mysecret1234"', "export API_KEY='mysecret1234'",
+    'DB_PASSWORD = "mysecret1234"', 'DB_PASSWORD = "hunter 2 horse"', 'api_key="s3cr3t"',
+])
+def test_a_quoted_value_the_command_assigns_is_hidden(command):
+    assert "mysecret1234" not in redact_approval_display(command, force=True, is_command=True)
+    assert "hunter 2 horse" not in redact_approval_display(command, force=True, is_command=True)
+    assert "s3cr3t" not in redact_approval_display(command, force=True, is_command=True)

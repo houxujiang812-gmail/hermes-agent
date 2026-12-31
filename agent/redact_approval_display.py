@@ -87,6 +87,9 @@ _ANSI_C_QUOTED_RE = re.compile(r"'(?:\\.|[^'\\])*+'", re.DOTALL)
 _WORD_RE = re.compile(r"[^\s\"'=]+")
 _WORK_PER_CHAR, _WORK_FLOOR = 4, 1_000_000  # characters masked per command, a fraction of a second
 _GUARD = "x "  # keeps a piece that does not start a command from matching the start-of-line rules
+# What may precede a quote for the quoted text to be a data argument of its own, not a value: start of
+# the scanned text, whitespace, or a separator. ``KEY="v"`` keeps the quote in the command's own words.
+_DATA_AFTER = " \t\n;&|()"
 
 
 class ShellCommand(str):
@@ -142,10 +145,46 @@ def _mask_reference_literals(shown: str, redact: Callable[[str], str]) -> str:
     return _REFERENCE_WORD_RE.sub(one, shown)
 
 
-def _heredocs_end(text: str, i: int, heredocs: list[tuple[str, str]]) -> int:
-    """Where the here-document bodies that begin after the line break at *i* end: the text's end when one never does."""
+def _starts_data(text: str, i: int, begin: int) -> bool:
+    """Whether the quote at *i* opens a data argument of its own: it starts a word, and is not the value
+    of an assignment (``KEY="v"``, ``KEY = "v"``) or of a label (``"key": "v"``)."""
+    if i != begin and text[i - 1] not in _DATA_AFTER:
+        return False
+    before = i - 1
+    while before >= 0 and text[before] in " \t":
+        before -= 1
+    return before < 0 or text[before] not in "=:"
+
+
+def _quote_toggle(text: str, i: int, begin: int, plain: list[tuple[int, int]] | None, quoted: bool,
+                  quote_plain: int | None, quote_sub: bool, mark: int) -> tuple[bool, int | None, bool, int]:
+    """Advance the double-quote state at *i*. The opening quote starts a data span (and remembers how many
+    plain spans exist, so an interpolated quote can drop the ones inside it); the closing one records it."""
+    if quoted:
+        _quote_close(plain, quote_plain, quote_sub, mark, i + 1)
+        return False, None, quote_sub, mark
+    return True, (i if _starts_data(text, i, begin) else None), False, len(plain) if plain is not None else 0
+
+
+def _quote_close(plain: list[tuple[int, int]] | None, start: int | None, has_substitution: bool,
+                 mark: int, end: int) -> None:
+    """Record the value ended at ``end`` as one plain span, or drop the spans of a quoted command."""
+    if plain is None or start is None:
+        return
+    if has_substitution:  # it interpolates a command: the command's own words, not data
+        del plain[mark:]
+    else:
+        plain.append((start, end))
+
+
+def _heredocs_end(text: str, i: int, heredocs: list[tuple[str, str]],
+                  plain: list[tuple[int, int]] | None = None) -> int:
+    """Where the here-document bodies that begin after the line break at *i* end: the text's end when one
+    never does. *plain* collects each body's span: a body is data, masked as text, not as shell."""
     for dash, word in heredocs:
         last = re.compile(rf"^{dash and chr(9) + '*'}{re.escape(word)}$", re.MULTILINE).search(text, i + 1)
+        if plain is not None:
+            plain.append((i + 1, last.start() if last else len(text)))
         if not last:
             return len(text)
         i = last.end()
@@ -162,15 +201,18 @@ def _is_group_paren(text: str, i: int, begin: int, parens: list[str]) -> bool:
     return (parens.pop() if parens else "") != "word" and text[i + 1:i + 2] in ("", *" \t\n;&|)<>`")
 
 
-def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[int, int]], list[tuple[int, int]]]:
+def _scan(text: str, i: int, closer: str, depth: int,
+          plain: list[tuple[int, int]] | None = None) -> tuple[int, list[tuple[int, int]], list[tuple[int, int]]]:
     """Read shell text from *i* to *closer*: its end (-1 when it never closes), and the spans of the
     separators and command substitutions on this level. The body of a here-document is not split, nor what
-    follows an unclosed quote. A parenthesis inside a word (``pw=a(b)c``) separates nothing."""
+    follows an unclosed quote. A parenthesis inside a word (``pw=a(b)c``) separates nothing. *plain*
+    collects the spans that are data rather than the command's own words: a here-document body, and a
+    quoted argument that starts a word (``printf '%s\\n' 'API_KEY= abc'``)."""
     separators: list[tuple[int, int]] = []
     substitutions: list[tuple[int, int]] = []
     parens: list[str] = []
     heredocs: list[tuple[str, str]] = []
-    begin, braces, quoted, n = i, 0, False, len(text)
+    begin, braces, quoted, quote_plain, quote_sub, mark, n = i, 0, False, None, False, 0, len(text)
     while i < n:
         c = text[i]
         if c == "\\":
@@ -179,12 +221,14 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
         if c == closer and not quoted and not parens and not braces:
             return i, separators, substitutions
         if c == '"':
-            quoted = not quoted
+            quoted, quote_plain, quote_sub, mark = _quote_toggle(
+                text, i, begin, plain, quoted, quote_plain, quote_sub, mark)
         elif c == "`" or text.startswith("$(", i):
             start = i + (1 if c == "`" else 2)
-            end = _scan(text, start, "`" if c == "`" else ")", depth + 1)[0] if depth < _MAX_NESTING else -1
+            end = _scan(text, start, "`" if c == "`" else ")", depth + 1, plain)[0] if depth < _MAX_NESTING else -1
             if end < 0:
                 break
+            quote_sub |= quoted
             substitutions.append((i, end + 1))
             i = end
         elif text.startswith("${", i):
@@ -198,6 +242,8 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
             literal = (_ANSI_C_QUOTED_RE if text[i - 1:i] == "$" else _QUOTED_RE).match(text, i)
             if not literal:
                 break
+            if plain is not None and _starts_data(text, i, begin):
+                plain.append((i, literal.end()))
             i = literal.end() - 1
         elif braces:
             pass
@@ -207,7 +253,7 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
                 break
             continue
         elif c == "\n" and heredocs:
-            i, heredocs = _heredocs_end(text, i, heredocs), []
+            i, heredocs = _heredocs_end(text, i, heredocs, plain), []
             continue
         elif text.startswith("<<", i):
             opened = None if "math" in parens or text.startswith("<<<", i) else _HEREDOC_RE.match(text, i)
@@ -219,6 +265,38 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
             separators.append((i, i + 1))
         i += 1
     return -1, separators, substitutions
+
+
+def _plain_spans(text: str) -> list[tuple[int, int]]:
+    """Where *text* is data rather than the command's own words: here-document bodies and standalone
+    quoted arguments. Ordered and disjoint, so each is masked as plain text exactly once."""
+    spans: list[tuple[int, int]] = []
+    _scan(text, 0, "", 0, spans)
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def redact_command_text(text: str, force: bool) -> str:
+    """A command's own words masked as shell, and each data span (a here-document body, a standalone quoted
+    argument) masked as plain text exactly once (#179755)."""
+    from agent.redact import redact_sensitive_text
+
+    def redact_command(part: str) -> str:
+        return redact_sensitive_text(part, force=force, command=True)
+
+    out, pos = [], 0
+    for start, end in _plain_spans(text):
+        out += [redact_shell_text(text[pos:start], redact_command),
+                redact_sensitive_text(text[start:end], force=force)]
+        pos = end
+    out.append(redact_shell_text(text[pos:], redact_command))
+    return "".join(out)
 
 
 def redact_shell_text(text: str, redact: Callable[[str], str]) -> str:
@@ -368,6 +446,6 @@ def redact_approval_display(text: str | None, *, force: bool = False, prose: boo
     if not (is_command or isinstance(text, ShellCommand)):
         return sanitize_command_for_display(redact_sensitive_text(str(text or ""), force=force), prose=prose)
     source, masked = str(text or ""), force or _redact_enabled()
-    shown = redact_shell_text(source, lambda t: redact_sensitive_text(t, force=force))
+    shown = redact_command_text(source, force)
     return ShellCommand(sanitize_command_for_display(shown, prose=prose), masked=masked,
                         source=source if masked and not force else None)

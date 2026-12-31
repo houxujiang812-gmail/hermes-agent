@@ -13,6 +13,9 @@ import re
 
 _SPACED_EQ_RE = re.compile(r"[ \t]=|=[ \t]")
 _SPACED_SEP = r"(?:[ \t]++=(?![=>~])[ \t]*+|=(?![=>~])[ \t]++)"
+# Shell reading (#179755): a space after ``=`` ends an empty assignment, so the next word is the
+# program, not a value. Only the ``NAME = value`` form remains.
+_SPACED_SEP_CMD = r"[ \t]++=(?![=>~])[ \t]*+"
 _QUOTED = r"(?P<q>['\"])(?P<qv>(?:\\.|(?!(?P=q))[^\\\n])++)(?P=q)(?=[ \t]*+(?:[;,#]|//|\r?$))"
 # The value must end its line (an INI ``;``/``#`` comment may follow): ``auth = a or b`` is code.
 _UNQUOTED = r"(?P<uv>[^\s'\"]++)(?=(?:[ \t]++[#;][^\n]*+)?[ \t]*+\r?$)"
@@ -21,12 +24,12 @@ _IDENTIFIER_PATH_RE = re.compile(r"[A-Za-z_$][\w$]*+(?:\.[A-Za-z_$][\w$]*+)*+")
 
 
 @functools.cache
-def _patterns() -> tuple["re.Pattern[str]", ...]:
+def _patterns(command: bool = False) -> tuple["re.Pattern[str]", ...]:
     from agent.redact import _LINE_NUMBER_GUTTER
 
     # Keys are one possessive run checked by _key_names_secret: the key must reach the separator, so
     # the run is the only candidate, and `[..]*NAME[..]*` backtracking is superlinear on long runs.
-    value = rf"{_SPACED_SEP}(?:{_QUOTED}|{_UNQUOTED})"
+    value = rf"{_SPACED_SEP_CMD if command else _SPACED_SEP}(?:{_QUOTED}|{_UNQUOTED})"
     sp = r"(?<=[Aa][Pp][Ii]) (?=[Kk][Ee][Yy])"  # _SECRET_CFG_NAMES' ``api key``: the only space a key holds
     dotted = re.compile(
         rf"(?<![A-Za-z0-9_.\-])(?!(?<=[Aa][Pp][Ii] )[Kk][Ee][Yy])(?P<key>(?P<name>(?:[A-Za-z0-9_\-]|{sp})*+\.(?:[A-Za-z0-9_.\-]|{sp})*+)){value}",
@@ -85,7 +88,7 @@ def _quoted_value_is_secret(key: str, value: str) -> bool:
         not any(c.isspace() for c in value) and _looks_like_opaque_credential(value))
 
 
-def redact_spaced_cfg_assignments(text: str, mask) -> str:
+def redact_spaced_cfg_assignments(text: str, mask, *, command: bool = False) -> str:
     """Mask config secrets written ``key = value``; the adjacent ``key=value`` form is not matched."""
     from agent.redact import _should_redact_assignment
 
@@ -103,6 +106,6 @@ def redact_spaced_cfg_assignments(text: str, mask) -> str:
 
     if not _SPACED_EQ_RE.search(text):  # the common case: nothing spaced around ``=`` to look at
         return text
-    dotted, anchored = _patterns()
+    dotted, anchored = _patterns(command)
     text = dotted.sub(lambda m: _sub(m, True), text)
     return anchored.sub(lambda m: _sub(m, False), text)
