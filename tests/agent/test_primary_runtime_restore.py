@@ -62,13 +62,8 @@ def _make_tool_defs(*names: str) -> list:
     ]
 
 
-def _make_agent(
-    fallback_model=None,
-    provider="custom",
-    base_url="https://my-llm.example.com/v1",
-    request_overrides=None,
-):
-    """Create a minimal AIAgent with optional fallback config."""
+def _build_agent(**kwargs):
+    """An AIAgent built under the unit-test patches (no live endpoint probes)."""
     with (
         patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
         patch("tools.schemas.check_toolset_requirements", return_value={}),
@@ -84,18 +79,48 @@ def _make_agent(
         ),
         patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
     ):
-        agent = AIAgent(
-            api_key="test-key-12345678",
-            base_url=base_url,
-            provider=provider,
-            quiet_mode=True,
-            skip_context_files=True,
-            skip_memory=True,
-            fallback_model=fallback_model,
-            request_overrides=dict(request_overrides or {}),
-        )
+        agent = AIAgent(quiet_mode=True, skip_context_files=True, skip_memory=True, **kwargs)
         agent.client = MagicMock()
         return agent
+
+
+def _make_agent(
+    fallback_model=None,
+    provider="custom",
+    base_url="https://my-llm.example.com/v1",
+    request_overrides=None,
+    credential_source=None,
+):
+    """Create a minimal AIAgent with optional fallback config."""
+    return _build_agent(
+        api_key="test-key-12345678",
+        base_url=base_url,
+        provider=provider,
+        credential_source=credential_source,
+        fallback_model=fallback_model,
+        request_overrides=dict(request_overrides or {}),
+    )
+
+
+def _pooled_entry(provider, entry_id, api_key, base_url):
+    """A stored pool row shaped like the entries ``CredentialPool.select`` returns."""
+    from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential
+    return PooledCredential.from_dict(provider, {
+        "id": entry_id, "label": entry_id, "auth_type": AUTH_TYPE_API_KEY, "source": "manual",
+        "priority": 0, "access_token": api_key, "base_url": base_url})
+
+
+def _stored_primary_pool(agent, base_url=""):
+    """The primary's own provider pool holding one stored account: what the restore used to re-select."""
+    rt = agent._primary_runtime
+    entry = MagicMock(provider=rt["provider"], id="stored-account", label="stored-account")
+    entry.runtime_api_key = entry.access_token = "sk-stored-account-0123456789"
+    entry.runtime_base_url = entry.base_url = base_url or rt["base_url"]
+    pool = MagicMock(provider=rt["provider"])
+    pool.has_available.return_value = True
+    pool.next_available_at.return_value = None
+    pool.select.return_value = entry
+    return pool
 
 
 def _mock_resolve(base_url="https://openrouter.ai/api/v1", api_key="fallback-key-1234"):
@@ -884,3 +909,137 @@ class TestSwitchModelRequestOverridesSnapshot:
             result = agent._restore_primary_runtime()
         assert result is True
         assert agent.request_overrides == overrides
+
+
+# ---------------------------------------------------------------------------
+# An explicit launch credential survives a fallback that carries its own pool (#180741)
+# ---------------------------------------------------------------------------
+
+class TestExplicitCredentialRestore:
+    """A key typed on the launch (CLI ``--api-key``) has no pool behind it: resolution sends it and
+    attaches none. A fallback with a pool of its own must not let the restore swap in a stored
+    account, or the rest of the session silently runs on someone else's key."""
+
+    def test_cross_provider_pooled_fallback_keeps_the_launch_key(self):
+        from agent.credential_pool import CredentialPool
+
+        agent = _make_agent(
+            fallback_model={"provider": "openrouter", "model": "anthropic/claude-sonnet-4"},
+            credential_source="explicit",
+        )
+        agent._fallback_activated = True
+        agent._credential_pool = CredentialPool(
+            "openrouter", [_pooled_entry("openrouter", "stored-T", "sk-stored-0123456789", "https://openrouter.ai/api/v1")])
+        agent._credential_pool_entry_id = "stored-T"
+        agent._swap_credential = MagicMock()
+        primary_pool = _stored_primary_pool(agent)
+
+        with (
+            patch("agent.custom_entry_pool.load_runtime_pool", return_value=primary_pool) as load_runtime_pool,
+            patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+        ):
+            assert agent._restore_primary_runtime() is True
+
+        assert agent.api_key == "test-key-12345678"
+        assert agent._client_kwargs["api_key"] == "test-key-12345678"
+        assert agent._credential_pool is None
+        assert agent._credential_pool_entry_id is None
+        agent._swap_credential.assert_not_called()
+        load_runtime_pool.assert_not_called()
+        assert agent._primary_runtime["explicit_credential"] is True
+
+    def test_same_provider_fallback_pool_keeps_the_launch_key(self):
+        """The fallback's pool matches the primary's provider, so nothing forces a reload: the restore
+        must still drop it rather than re-select one of its accounts."""
+        from agent.credential_pool import CredentialPool
+
+        base_url = "https://api.z.ai/api/paas/v4"
+        agent = _make_agent(provider="zai", base_url=base_url, credential_source="explicit")
+        agent._fallback_activated = True
+        agent._credential_pool = CredentialPool(
+            "zai", [_pooled_entry("zai", "F", "sk-stored-zai-0123456789", base_url)])
+        agent._credential_pool_entry_id = "F"
+        agent._swap_credential = MagicMock()
+
+        with (
+            patch("agent.credential_pool.load_pool", side_effect=AssertionError("restore must not load a pool")),
+            patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+        ):
+            assert agent._restore_primary_runtime() is True
+
+        assert agent.provider == "zai"
+        assert agent.api_key == "test-key-12345678"
+        assert agent._credential_pool is None
+        assert agent._credential_pool_entry_id is None
+        agent._swap_credential.assert_not_called()
+        assert agent._primary_runtime["explicit_credential"] is True
+
+    def test_stored_primary_still_reloads_its_pool(self):
+        """A pooled/stored primary (no explicit launch key) keeps the existing re-select behaviour."""
+        agent = _make_agent(provider="openai-api", base_url="https://api.openai.com/v1")
+        assert agent._primary_runtime["explicit_credential"] is False
+        agent._fallback_activated = True
+        agent._credential_pool = MagicMock(provider="deepseek")
+
+        primary_pool = MagicMock()
+        primary_pool.provider = "openai-api"
+        primary_pool.has_available.return_value = False
+        with (
+            patch("agent.credential_pool.load_pool", return_value=primary_pool) as load_pool,
+            patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+        ):
+            assert agent._restore_primary_runtime() is True
+
+        load_pool.assert_called_once_with("openai-api")
+        assert agent._credential_pool is primary_pool
+
+    def test_resolver_explicit_key_survives_a_pooled_fallback(self, monkeypatch):
+        """probe_slot.py parity: the CLI resolves a key typed on the command line, builds the agent
+        from that runtime, falls back to a provider with a pool, and comes back next turn."""
+        from agent.credential_pool import CredentialPool
+        from hermes_cli import runtime_provider as rp
+
+        own = "own-key-0123456789abcdef"
+        primary_base, fallback_base = "http://127.0.0.1:9/primary", "https://api.deepseek.com/v1"
+        monkeypatch.setattr(rp, "_get_model_config",
+                            lambda: {"provider": "zai", "default": "glm-5", "base_url": primary_base})
+        runtime = rp.resolve_runtime_provider(
+            requested="zai", explicit_api_key=own, explicit_base_url=primary_base, target_model="glm-5")
+        assert (runtime["source"], runtime["api_key"], runtime.get("credential_pool")) == ("explicit", own, None)
+
+        fallback = {"provider": "deepseek", "model": "deepseek-v4-flash",
+                    "base_url": fallback_base, "api_key": "probe-key-fallback"}
+        fallback_pool = CredentialPool(
+            "deepseek", [_pooled_entry("deepseek", "F", "probe-key-fallback", fallback_base)])
+        agent = _build_agent(
+            model="glm-5", fallback_model=[fallback], credential_source=runtime.get("source"),
+            **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "requested_provider",
+                                           "api_mode", "credential_pool")})
+        assert agent.credential_source == "explicit"
+        assert agent.api_key == own
+
+        stored_pool = _stored_primary_pool(agent, base_url=primary_base)
+        with (
+            patch("agent.auxiliary_client.resolve_provider_client",
+                  return_value=(_mock_resolve(base_url=fallback_base, api_key="probe-key-fallback"), None)),
+            patch("agent.custom_entry_pool.load_route_pool", return_value=fallback_pool),
+        ):
+            assert agent._try_activate_fallback() is True
+            assert agent._credential_pool is fallback_pool  # the fallback attached its own pool
+            assert agent.api_key != own
+            with (
+                patch("agent.custom_entry_pool.load_runtime_pool", return_value=stored_pool) as load_runtime_pool,
+                patch("agent.credential_pool.load_pool", return_value=stored_pool) as load_pool,
+                patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
+            ):
+                assert agent._restore_primary_runtime() is True
+
+        assert agent._fallback_activated is False
+        assert agent.provider == "zai"
+        assert agent.base_url == primary_base
+        assert agent.api_key == own
+        assert agent._client_kwargs["api_key"] == own
+        assert agent._credential_pool is None
+        assert agent._credential_pool_entry_id is None
+        load_runtime_pool.assert_not_called()
+        load_pool.assert_not_called()
