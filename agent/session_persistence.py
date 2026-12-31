@@ -196,14 +196,24 @@ def _db_flush_seed_ids(agent) -> set:
     return seed_ids if isinstance(seed_ids, set) else set()
 
 
+def _db_uid_scope(agent) -> tuple[set[str], set[str], set[str]]:
+    """This session's uid bookkeeping: ``message_uid``s seen durable or reserved for a batch (a reservation is
+    not proof of commit), the subset still awaiting its acknowledgement, and the caller-supplied uids whose
+    batch write went unacknowledged. The last set is retry evidence only — a caller's uid never becomes one
+    this turn owns, so a fresh turn reusing it inserts as usual. Keyed to the session (a rollover starts
+    empty) and carried over with it on compression-tip adoption."""
+    session_id = getattr(agent, "session_id", None)
+    scope = getattr(agent, "_db_store_uid_scope", None)
+    if not (isinstance(scope, tuple) and len(scope) == 4 and scope[0] == session_id):
+        scope = agent._db_store_uid_scope = (session_id, set(), set(), set())
+    return scope[1], scope[2], scope[3]
+
+
 def _db_flush_uid_sets(agent) -> tuple[set[str], set[str]]:
     """``message_uid``s seen durable in this session or reserved for a batch (a reservation is not proof of
     commit), and the subset whose write still awaits its acknowledgement."""
-    session_id = getattr(agent, "session_id", None)
-    scope = getattr(agent, "_db_store_uid_scope", None)
-    if not (isinstance(scope, tuple) and scope[0] == session_id):
-        scope = agent._db_store_uid_scope = (session_id, set(), set())
-    return scope[1], scope[2]
+    issued, pending, _supplied = _db_uid_scope(agent)
+    return issued, pending
 
 
 def _db_flush_scan_start(agent, messages: list[dict]) -> int:
@@ -332,7 +342,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
     tool_uid_owners: dict = {}  # tool_call_uid_from_history memo; the scanned dicts outlive this loop
     # Uids proven ours (durable, or reserved for a batch) let the writer skip a re-sent copy; it skips only an
     # ACTIVE row with the same replay payload, checked inside the write transaction.
-    store_uids, pending = _db_flush_uid_sets(agent)
+    store_uids, pending, supplied = _db_uid_scope(agent)
     for msg_idx in range(_db_flush_scan_start(agent, messages), len(messages)):
         msg = messages[msg_idx]
         # Append-only flush: a mid-turn persist of scaffolding would commit a synthetic turn the end-of-turn
@@ -378,9 +388,11 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
             if (tool_uid := tool_call_uid_from_history(messages, msg_idx, tool_uid_owners)) is not None:
                 msg[TOOL_CALL_UID] = tool_uid
         row = _db_flush_row(agent, msg, ov_idx == msg_idx or msg is pending_cli_message)
-        if uid is not None and uid in store_uids:
+        # A caller-supplied uid whose batch write went unacknowledged is retry evidence too: the store then
+        # compares the row it holds, so a genuinely different message still inserts.
+        if uid is not None and (uid in store_uids or uid in supplied):
             row[RESTORED_FROM_STORE] = True
-            if uid in pending:
+            if uid in pending or uid in supplied:
                 row[TOOL_WRITE_RETRY] = True
         batch_rows.append(row)
         batch_msgs.append(msg)
@@ -408,20 +420,25 @@ def _reserve_batch_uids(agent, rows: list[dict], messages: list[dict]) -> None:
     # one of the two, or a second input and answer on a tool-free turn). Every new reservation awaits its
     # acknowledgement: that commit may have pruned an older row's compaction checkpoint in any batch.
     staged_user = getattr(agent, "_issued_turn_user_uid", None)
+    issued, pending, supplied = _db_uid_scope(agent)
     # Only uids we mint or own may mark a retry: a user row's supplied uid counts when the turn adopted
-    # it from ``persist_user_message_uid``; any other caller-supplied uid alone does not establish one.
+    # it from ``persist_user_message_uid``. Any other caller-supplied uid still names a row this batch is
+    # writing, so the attempt is kept as unacknowledged retry evidence — a retry of the same batch must be
+    # recognised — without the uid ever reading as one this turn owns.
     for row in rows:
-        uid = row.get(MESSAGE_UID)
-        owned_user = row["role"] == "user" and staged_user == (agent.session_id, uid)
-        if uid and not row.get(RESTORED_FROM_STORE) and not owned_user:
-            return
-    issued, pending = _db_flush_uid_sets(agent)
+        uid, owned_user = row.get(MESSAGE_UID), False
+        if uid and "_row_id" not in row and DB_ROW_SNAPSHOT not in row and not row.get(RESTORED_FROM_STORE):
+            owned_user = row["role"] == "user" and staged_user == (agent.session_id, uid)
+            if not owned_user:
+                supplied.add(uid)
     for row, msg in zip(rows, messages):
         if "_row_id" not in row and DB_ROW_SNAPSHOT not in row:
             if row["role"] == "assistant" and not row.get(MESSAGE_UID) and row["tool_calls"]:
                 if uids := tool_call_uid_map(msg.get(TOOL_CALL_UIDS), row["tool_calls"]):
                     msg[TOOL_CALL_UIDS] = uids
             row.update(message_identity(msg, with_tool_uids=True))
+            if row[MESSAGE_UID] in supplied:
+                continue  # the caller's uid: recorded as retry evidence, never as ours
             if not row.get(RESTORED_FROM_STORE):
                 pending.add(row[MESSAGE_UID])
             issued.add(row[MESSAGE_UID])
@@ -462,7 +479,7 @@ def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[di
             session_id=agent.session_id, messages=batch_rows,
             compression_lock_holder=getattr(agent, "_active_compression_lock_holder", None), **guards)
     sync_flushed_message_markers(batch_msgs, batch_rows)
-    issued, pending = _db_flush_uid_sets(agent)
+    issued, pending, supplied = _db_uid_scope(agent)
     for msg in batch_msgs:
         # Only the first acknowledged write may bypass the history guard. A later
         # repair can fold a separately stored follow-up into this live row.
@@ -470,6 +487,7 @@ def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[di
         if (uid := message_uid_or_none(msg)) is not None:
             issued.add(uid)
             pending.discard(uid)
+            supplied.discard(uid)  # its write is acknowledged: the live dict carries the marker from here
     if newest_checkpoint_carrier(batch_msgs, "codex_reasoning_items") >= 0:
         # The insert already rewrote the older rows (SessionDB._drop_shadowed_checkpoint_rows); mirror it on
         # the live transcript so forks/compaction built from memory carry one checkpoint too. Markers stay:
