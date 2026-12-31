@@ -72,6 +72,12 @@ def browser_dialog(
 ) -> str:
     """Respond to a pending dialog on the active task's CDP supervisor."""
     supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
+    if supervisor is None:  # browser.cdp_url set without browser_exec: attach on demand, as browser_cdp does
+        # health: allow PLC0415 -- browser.session_cdp loads the browser config; the tool registry imports this file
+        from browser.session_cdp import ensure_cdp_supervisor
+
+        ensure_cdp_supervisor(task_id or "default")
+        supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
     if supervisor is None:
         return json.dumps({
             "success": False,

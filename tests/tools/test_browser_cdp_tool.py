@@ -261,6 +261,57 @@ def test_frame_id_route_screenshot_base64_passes_through(fake_supervisor):
     assert result["result"]["data"] == data
 
 
+def test_frame_id_route_attaches_the_configured_cdp_override(fake_supervisor, monkeypatch):
+    """browser.cdp_url set without browser_exec: the supervisor is attached on demand for frame_id
+    routing instead of reporting that none is attached (#179925)."""
+    calls = []
+
+    def attach(task_id):
+        calls.append(task_id)
+        fake_supervisor({"result": {"type": "string", "value": "ok"}})
+
+    monkeypatch.setattr(browser_session_cdp, "ensure_cdp_supervisor", attach)
+
+    result = json.loads(browser_cdp_tool._browser_cdp_via_supervisor(
+        task_id="default", frame_id="oopif-1", method="Runtime.evaluate", params={}, timeout=5))
+
+    assert result["success"] is True
+    assert calls == ["default"]
+
+
+def test_frame_id_route_refuses_when_no_endpoint_is_configured(fake_supervisor, monkeypatch):
+    """No override and no session: the refusal stays (frame_id routing never falls back to argv)."""
+    monkeypatch.setattr(browser_session_cdp, "ensure_cdp_supervisor", lambda task_id: None)
+
+    result = json.loads(browser_cdp_tool._browser_cdp_via_supervisor(
+        task_id="default", frame_id="oopif-1", method="Runtime.evaluate", params={}, timeout=5))
+
+    assert "No CDP supervisor" in result["error"]
+
+
+def test_browser_dialog_attaches_the_configured_cdp_override(monkeypatch):
+    """browser_dialog claims to act on browser.cdp_url too: attach the supervisor on demand (#179925)."""
+    from tools import browser_dialog_tool
+
+    attached = []
+
+    class _Sup:
+        def respond_to_dialog(self, action, prompt_text=None, dialog_id=None):
+            return {"ok": True, "dialog": {"type": "alert", "message": "hi"}}
+
+    class _Registry:
+        def get(self, task_id):
+            return _Sup() if attached else None
+
+    monkeypatch.setattr(browser_dialog_tool, "SUPERVISOR_REGISTRY", _Registry())
+    monkeypatch.setattr(browser_session_cdp, "ensure_cdp_supervisor", lambda task_id: attached.append(task_id))
+
+    out = json.loads(browser_dialog_tool.browser_dialog(action="dismiss", task_id="task-9"))
+
+    assert out["success"] is True
+    assert attached == ["task-9"]
+
+
 def test_screenshot_base64_passes_through_unredacted(cdp_server):
     """The Fernet pattern matches arbitrary spans inside base64 payloads —
     a screenshot whose base64 contains "gAAAA..." must stay byte-identical

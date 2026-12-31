@@ -331,6 +331,12 @@ def _browser_cdp_via_supervisor(task_id: str, frame_id: str, method: str, params
                           "supervisor attached via /browser connect or an active Browserbase session.")
 
     supervisor = SUPERVISOR_REGISTRY.get(task_id)
+    if supervisor is None:  # browser.cdp_url set without browser_exec: attach on demand, as browser_cdp does
+        # health: allow PLC0415 -- browser.session_cdp loads the browser config; the tool registry imports this file
+        from browser.session_cdp import ensure_cdp_supervisor
+
+        ensure_cdp_supervisor(task_id)
+        supervisor = SUPERVISOR_REGISTRY.get(task_id)
     if supervisor is None:
         return tool_error(f"No CDP supervisor is attached for task={task_id!r}. Call browser_exec or "
                           "/browser connect first so the supervisor can attach; Page.getFrameTree lists the "

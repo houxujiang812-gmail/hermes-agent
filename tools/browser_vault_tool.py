@@ -246,17 +246,19 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
 
 def _ensure_supervisor(task_id: str):
     """The supervisor for ``task_id`` (browser_exec attaches one on every call), attaching one on demand to
-    the task's session CDP endpoint when none is running. None when no endpoint is known; a fill then
-    refuses rather than touching argv."""
+    the task's session CDP endpoint — or, when the task has no session yet, to the configured
+    ``browser.cdp_url``/override endpoint that browser_cdp and browser_dialog drive. None when neither is
+    known; a fill then refuses rather than touching argv."""
     from browser.supervisor import SUPERVISOR_REGISTRY
 
     supervisor = SUPERVISOR_REGISTRY.get(task_id)
     if supervisor is not None:
         return supervisor
     from browser.session import session_for_task
-    from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
+    # health: allow PLC0415 -- browser.session_cdp loads the browser config; tool registration imports this file
+    from browser.session_cdp import get_cdp_override_raw, get_dialog_policy_config, resolve_cdp_override
 
-    cdp_url = str(session_for_task(task_id).get("cdp_url") or "")
+    cdp_url = str(session_for_task(task_id).get("cdp_url") or "") or get_cdp_override_raw()
     if not cdp_url:
         return None
     policy, timeout_s = get_dialog_policy_config()

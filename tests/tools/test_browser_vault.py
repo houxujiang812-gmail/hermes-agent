@@ -1473,6 +1473,7 @@ class TestBrowserVaultTools:
         with patch("agent.vault_store.get_vault_store", return_value=store), \
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch("browser.session.session_for_task", return_value={}), \
+             patch("browser.session_cdp.get_cdp_override_raw", return_value=""), \
              patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg:
             reg.get.return_value = None
             raw = browser_vault_tool.browser_vault_fill(meta.id)
@@ -1482,6 +1483,17 @@ class TestBrowserVaultTools:
         reg.get_or_start.assert_not_called()
         assert "s3cret-pw" not in json.dumps([str(c) for c in reg.mock_calls]) and "s3cret-pw" not in raw
 
+    def test_supervisor_attaches_to_the_configured_cdp_override_without_a_session(self):
+        """browser.cdp_url without browser_exec: the vault attaches to the configured endpoint (#179925)."""
+        from tools import browser_vault_tool
+
+        with patch("browser.session.session_for_task", return_value={}), \
+             patch("browser.session_cdp.get_cdp_override_raw",
+                   return_value="ws://127.0.0.1:9222/devtools/browser/x"), \
+             patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg:
+            reg.get.return_value = None
+            assert browser_vault_tool._ensure_supervisor("task-1") is reg.get_or_start.return_value
+        assert reg.get_or_start.call_args.kwargs["cdp_url"] == "ws://127.0.0.1:9222/devtools/browser/x"
 
     def test_vault_canary_redacted_from_browser_cdp_results(self, store):
         """P1-1 regression: a filled, non-token-shaped canary password must be
