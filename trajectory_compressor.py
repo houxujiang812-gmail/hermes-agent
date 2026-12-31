@@ -22,9 +22,10 @@ import hermes_yaml as yaml
 import logging
 import asyncio
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
-from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Iterable, Optional
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from itertools import accumulate
 
 from utils import base_url_host_matches, base_url_hostname
 import fire
@@ -125,7 +126,7 @@ def _load_jsonl(path: Path, on_error: Optional[Callable[[int, json.JSONDecodeErr
     return entries
 
 
-def _write_jsonl(path: Path, entries) -> None:
+def _write_jsonl(path: Path, entries: Iterable[Any]) -> None:
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(json.dumps(entry, ensure_ascii=False) + '\n' for entry in entries)
 
@@ -180,16 +181,14 @@ class CompressionConfig:
         """Load configuration from YAML file (missing keys keep the defaults)."""
         with open(yaml_path, 'r', encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-        config = cls()
+        values = {}
         for section, keys in _YAML_SECTIONS.items():
-            for key in keys if section in data else ():
-                yaml_key, _, attr = key.partition(":")
-                attr = attr or yaml_key
-                value = data[section].get(yaml_key, getattr(config, attr))
-                if attr == "base_url":
-                    value = value or config.base_url  # ``base_url: null`` keeps the default
-                setattr(config, attr, value)
-        return config
+            for yaml_key, _, attr in (key.partition(":") for key in keys if section in data):
+                if yaml_key in data[section]:
+                    values[attr or yaml_key] = data[section][yaml_key]
+        if not values.get("base_url"):
+            values.pop("base_url", None)  # ``base_url: null`` keeps the default
+        return replace(cls(), **values)
 
 
 @dataclass
@@ -221,7 +220,7 @@ class TrajectoryMetrics:
         return dict(items)
 
 
-def _mean(values, default):
+def _mean(values: list[Any], default: float) -> float:
     return sum(values) / len(values) if values else default
 
 
@@ -248,7 +247,7 @@ class AggregateMetrics:
     processing_end_time: str = ""
     processing_duration_seconds: float = 0.0
 
-    def add_trajectory_metrics(self, metrics: TrajectoryMetrics):
+    def add_trajectory_metrics(self, metrics: TrajectoryMetrics) -> None:
         """Add a trajectory's metrics to the aggregate."""
         self.total_trajectories += 1
         self.total_tokens_before += metrics.original_tokens
@@ -293,6 +292,7 @@ _PROVIDER_HOSTS: tuple[tuple[str, str], ...] = (
     ("minimax.io", "minimax"),
 )
 
+_Turns = list[dict[str, str]]
 _SUMMARY_FALLBACK = "[CONTEXT SUMMARY]: [Summary generation failed - previous turns contained tool calls and responses that have been compressed to save context space.]"
 _STATUS_FMT = "[dim]✅ {compressed} compressed | ⏭️ {skipped} skipped | ⏱️ {timeouts} timeout | 🔄 {api_calls} API calls | ⚡ {in_flight} in-flight[/dim]"
 
@@ -327,6 +327,8 @@ class TrajectoryCompressor:
     Keeps protected head/tail turns, summarizes only as much of the middle as
     needed into one human summary turn, and keeps the remaining middle intact.
     """
+
+    _use_call_llm = False  # summaries go through call_llm (a known provider), else through a raw client
 
     def __init__(self, config: CompressionConfig):
         self.config = config
@@ -398,28 +400,26 @@ class TrajectoryCompressor:
         except Exception:
             return len(text) // 4
 
-    def count_trajectory_tokens(self, trajectory: list[dict[str, str]]) -> int:
+    def count_trajectory_tokens(self, trajectory: _Turns) -> int:
         return sum(self.count_turn_tokens(trajectory))
 
-    def count_turn_tokens(self, trajectory: list[dict[str, str]]) -> list[int]:
+    def count_turn_tokens(self, trajectory: _Turns) -> list[int]:
         return [self.count_tokens(turn.get("value", "")) for turn in trajectory]
 
-    def _find_protected_indices(self, trajectory: list[dict[str, str]]) -> tuple[set, int, int]:
+    def _find_protected_indices(self, trajectory: _Turns) -> tuple[set[int], int, int]:
         """Return ``(protected_set, compressible_start, compressible_end)``."""
-        n = len(trajectory)
-        first_seen: dict[str, int] = {}
-        for i, turn in enumerate(trajectory):
-            first_seen.setdefault(turn.get("from", ""), i)
-        protected = {first_seen[role] for role in ("system", "human", "gpt", "tool")
-                     if getattr(self.config, f"protect_first_{role}") and role in first_seen}
-        protected.update(range(max(0, n - self.config.protect_last_n_turns), n))
+        cfg, n = self.config, len(trajectory)
+        protect_first = {"system": cfg.protect_first_system, "human": cfg.protect_first_human,
+                         "gpt": cfg.protect_first_gpt, "tool": cfg.protect_first_tool}
+        roles = [turn.get("from", "") for turn in trajectory]
+        protected = {roles.index(role) for role, on in protect_first.items() if on and role in roles}
+        protected.update(range(max(0, n - cfg.protect_last_n_turns), n))
         # Compressible region: after the last protected head turn, before the first tail turn.
-        head_protected = [i for i in protected if i < n // 2]
-        tail_protected = [i for i in protected if i >= n // 2]
-        return protected, max(head_protected) + 1 if head_protected else 0, min(tail_protected) if tail_protected else n
+        start = max((i + 1 for i in protected if i < n // 2), default=0)
+        return protected, start, min((i for i in protected if i >= n // 2), default=n)
 
     @staticmethod
-    def _snap_boundary(trajectory: list[dict[str, str]], idx: int, min_idx: int, max_idx: int) -> int:
+    def _snap_boundary(trajectory: _Turns, idx: int, min_idx: int, max_idx: int) -> int:
         """Move a boundary onto the nearest turn boundary within ``[min_idx, max_idx]`` that does not
         split a gpt <tool_call>/tool <tool_response> pair.
 
@@ -440,7 +440,7 @@ class TrajectoryCompressor:
             backward -= 1
         return backward
 
-    def _extract_turn_content_for_summary(self, trajectory: list[dict[str, str]], start: int, end: int) -> str:
+    def _extract_turn_content_for_summary(self, trajectory: _Turns, start: int, end: int) -> str:
         """Format turns ``[start, end)`` for the summarization prompt (scrubbed, long values truncated)."""
         parts = []
         for i in range(start, end):
@@ -472,15 +472,17 @@ TURNS TO SUMMARIZE:
 
 Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
 
-    def _summary_request(self, prompt: str) -> tuple[Optional[float], dict[str, Any]]:
-        """Return ``(temperature, create-kwargs)``; temperature None means omit it."""
+    def _summary_request(self, prompt: str) -> dict[str, Any]:
+        """Arguments of ``call_llm`` or of the raw client's ``create``, which omits a temperature of None."""
         cfg = self.config
         temperature = _effective_temperature_for_model(cfg.summarization_model, cfg.temperature, cfg.base_url)
-        kwargs = {"model": cfg.summarization_model, "messages": [{"role": "user", "content": prompt}],
-                  "max_tokens": cfg.summary_target_tokens * 2}
-        if not getattr(self, '_use_call_llm', False) and temperature is not None:
-            kwargs["temperature"] = temperature
-        return temperature, kwargs
+        request = {"model": cfg.summarization_model, "messages": [{"role": "user", "content": prompt}],
+                   "max_tokens": cfg.summary_target_tokens * 2, "temperature": temperature}
+        if self._use_call_llm:
+            return {"provider": self._llm_provider, **request}
+        if temperature is None:
+            del request["temperature"]
+        return request
 
     def _finish_summary(self, response: Any) -> str:
         """Extract the summary text with the ``[CONTEXT SUMMARY]:`` prefix exactly once; a ``length`` stop is a failure."""
@@ -508,13 +510,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         for attempt in range(self.config.max_retries):
             try:
                 metrics.summarization_api_calls += 1
-                temperature, kwargs = self._summary_request(prompt)
-                if getattr(self, '_use_call_llm', False):
+                request = self._summary_request(prompt)
+                if self._use_call_llm:
                     from agent.auxiliary_client import call_llm
-                    response = call_llm(provider=self._llm_provider, temperature=temperature, **kwargs)
-                else:
-                    response = self.client.chat.completions.create(**kwargs)
-                return self._finish_summary(response)
+                    return self._finish_summary(call_llm(**request))
+                return self._finish_summary(self.client.chat.completions.create(**request))
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:
@@ -527,20 +527,18 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         for attempt in range(self.config.max_retries):
             try:
                 metrics.summarization_api_calls += 1
-                temperature, kwargs = self._summary_request(prompt)
-                if getattr(self, '_use_call_llm', False):
+                request = self._summary_request(prompt)
+                if self._use_call_llm:
                     from agent.auxiliary_client import async_call_llm
-                    response = await async_call_llm(provider=self._llm_provider, temperature=temperature, **kwargs)
-                else:
-                    response = await self._get_async_client().chat.completions.create(**kwargs)
-                return self._finish_summary(response)
+                    return self._finish_summary(await async_call_llm(**request))
+                return self._finish_summary(await self._get_async_client().chat.completions.create(**request))
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:
                     return _SUMMARY_FALLBACK
                 await asyncio.sleep(delay)
 
-    def _plan_compression(self, trajectory: list[dict[str, str]], metrics: TrajectoryMetrics) -> Optional[tuple[int, int]]:
+    def _plan_compression(self, trajectory: _Turns, metrics: TrajectoryMetrics) -> Optional[tuple[int, int]]:
         """Choose the ``[start, until)`` region to summarize, or None if nothing can be.
 
         Fills the pre-compression metrics either way. Accumulates turns from the
@@ -562,16 +560,9 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         if start >= end:
             return None
         # Replacing N turns with one summary saves sum(N) - summary_target_tokens.
-        target_tokens_to_compress = total_tokens - cfg.target_max_tokens + cfg.summary_target_tokens
-        accumulated = 0
-        until = start
-        for i in range(start, end):
-            accumulated += turn_tokens[i]
-            until = i + 1
-            if accumulated >= target_tokens_to_compress:
-                break
-        if accumulated < target_tokens_to_compress and until < end:
-            until = end
+        needed = total_tokens - cfg.target_max_tokens + cfg.summary_target_tokens
+        running = enumerate(accumulate(turn_tokens[start:end]), start + 1)
+        until = next((i for i, saved in running if saved >= needed), end)
         # The remainder is kept verbatim, so a tail boundary on a tool turn would orphan a marker.
         until = self._snap_boundary(trajectory, until, start, end)
         # A region no larger than the summary replacing it cannot shrink the trajectory.
@@ -581,17 +572,14 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         metrics.turns_in_compressed_region = until - start
         return start, until
 
-    def _assemble_compressed(self, trajectory: list[dict[str, str]], start: int, until: int, summary: str,
-                             metrics: TrajectoryMetrics) -> list[dict[str, str]]:
+    def _assemble_compressed(self, trajectory: _Turns, start: int, until: int, summary: str,
+                             metrics: TrajectoryMetrics) -> _Turns:
         """Head (with summary notice on system) + summary human turn + verbatim tail; finalize metrics."""
-        compressed = []
-        for turn in trajectory[:start]:
-            turn = turn.copy()
+        head = [turn.copy() for turn in trajectory[:start]]
+        for turn in head:
             if turn.get("from") == "system" and self.config.add_summary_notice:
-                turn["value"] = turn["value"] + self.config.summary_notice_text
-            compressed.append(turn)
-        compressed.append({"from": "human", "value": summary})
-        compressed.extend(turn.copy() for turn in trajectory[until:])
+                turn["value"] += self.config.summary_notice_text
+        compressed = [*head, {"from": "human", "value": summary}, *(turn.copy() for turn in trajectory[until:])]
         metrics.compressed_turns = len(compressed)
         metrics.compressed_tokens = self.count_trajectory_tokens(compressed)
         metrics.turns_removed = metrics.original_turns - metrics.compressed_turns
@@ -601,7 +589,7 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         metrics.still_over_limit = metrics.compressed_tokens > self.config.target_max_tokens
         return compressed
 
-    def compress_trajectory(self, trajectory: list[dict[str, str]]) -> tuple[list[dict[str, str]], TrajectoryMetrics]:
+    def compress_trajectory(self, trajectory: _Turns) -> tuple[_Turns, TrajectoryMetrics]:
         """Compress one trajectory into the target budget; returns ``(trajectory, metrics)``."""
         metrics = TrajectoryMetrics()
         region = self._plan_compression(trajectory, metrics)
@@ -610,7 +598,7 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         summary = self._generate_summary(self._extract_turn_content_for_summary(trajectory, *region), metrics)
         return self._assemble_compressed(trajectory, *region, summary, metrics), metrics
 
-    async def compress_trajectory_async(self, trajectory: list[dict[str, str]]) -> tuple[list[dict[str, str]], TrajectoryMetrics]:
+    async def compress_trajectory_async(self, trajectory: _Turns) -> tuple[_Turns, TrajectoryMetrics]:
         """Async twin of ``compress_trajectory``."""
         metrics = TrajectoryMetrics()
         region = self._plan_compression(trajectory, metrics)
@@ -679,15 +667,13 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             all_entries.extend((file_path, idx, entry) for idx, entry in _load_jsonl(file_path, _warn))
         total_entries = len(all_entries)
 
-        console.print(f"\n{'='*60}")
-        console.print(f"📂 Input: {input_dir}")
-        console.print(f"📂 Output: {output_dir}")
-        console.print(f"📄 Files to process: {len(jsonl_files)}")
-        console.print(f"📊 Total trajectories: {total_entries:,}")
-        console.print(f"🎯 Target max tokens: {self.config.target_max_tokens:,}")
-        console.print(f"📝 Summary target tokens: {self.config.summary_target_tokens}")
-        console.print(f"⚡ Max concurrent API calls: {self.config.max_concurrent_requests}")
-        console.print(f"{'='*60}\n")
+        console.print("\n".join((
+            f"\n{'='*60}", f"📂 Input: {input_dir}", f"📂 Output: {output_dir}",
+            f"📄 Files to process: {len(jsonl_files)}", f"📊 Total trajectories: {total_entries:,}",
+            f"🎯 Target max tokens: {self.config.target_max_tokens:,}",
+            f"📝 Summary target tokens: {self.config.summary_target_tokens}",
+            f"⚡ Max concurrent API calls: {self.config.max_concurrent_requests}", f"{'='*60}\n",
+        )))
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), TaskProgressColumn(),
@@ -721,65 +707,65 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
                 json.dump(self.aggregate_metrics.to_dict(), f, indent=2)
             console.print(f"\n💾 Metrics saved to {metrics_path}")
 
-    def _print_summary(self):
+    def _print_summary(self) -> None:
         """Print comprehensive compression summary statistics."""
         m = self.aggregate_metrics.to_dict()
         s, t, u, a, z, p = m['summary'], m['tokens'], m['turns'], m['averages'], m['summarization'], m['processing']
-        total, compressed = s['total_trajectories'], s['trajectories_compressed']
-        pct = lambda n: (n / max(total, 1)) * 100
-        duration = p['duration_seconds']
-        time_str = f"{duration/60:.1f} minutes" if duration > 60 else f"{duration:.1f} seconds"
+        total, compressed, duration = s['total_trajectories'], s['trajectories_compressed'], p['duration_seconds']
 
-        sections = [
+        def share(count: int, width: int = 10) -> str:
+            return f"{count:>{width},}  ({count / max(total, 1) * 100:>5.1f}%)"
+
+        # (title, padding after it, rows of (label, value, padding after it))
+        sections: list[tuple[str, int, list[tuple[str, str, int]]]] = [
             ("📁 TRAJECTORIES", 54, [
-                f"║{'':4}Total Processed:        {total:>10,}{' '*32}║",
-                f"║{'':4}├─ Compressed:          {compressed:>10,}  ({pct(compressed):>5.1f}%){' '*18}║",
-                f"║{'':4}├─ Skipped (under limit):{s['trajectories_skipped_under_target']:>9,}  ({pct(s['trajectories_skipped_under_target']):>5.1f}%){' '*18}║",
-                f"║{'':4}├─ Still over limit:    {s['trajectories_still_over_limit']:>10,}  ({pct(s['trajectories_still_over_limit']):>5.1f}%){' '*18}║",
-                f"║{'':4}└─ Failed:              {s['trajectories_failed']:>10,}{' '*32}║",
+                ("Total Processed:        ", f"{total:>10,}", 32),
+                ("├─ Compressed:          ", share(compressed), 18),
+                ("├─ Skipped (under limit):", share(s['trajectories_skipped_under_target'], 9), 18),
+                ("├─ Still over limit:    ", share(s['trajectories_still_over_limit']), 18),
+                ("└─ Failed:              ", f"{s['trajectories_failed']:>10,}", 32),
             ]),
             ("🔢 TOKENS", 60, [
-                f"║{'':4}Before Compression:     {t['total_before']:>15,} tokens{' '*21}║",
-                f"║{'':4}After Compression:      {t['total_after']:>15,} tokens{' '*21}║",
-                f"║{'':4}Total Saved:            {t['total_saved']:>15,} tokens{' '*21}║",
-                f"║{'':4}Overall Compression:    {t['overall_compression_ratio']:>14.1%}{' '*28}║",
-            ] + ([f"║{'':4}Space Savings:          {(t['total_saved'] / t['total_before']) * 100:>14.1f}%{' '*28}║"] if t['total_before'] > 0 else [])),
+                ("Before Compression:     ", f"{t['total_before']:>15,} tokens", 21),
+                ("After Compression:      ", f"{t['total_after']:>15,} tokens", 21),
+                ("Total Saved:            ", f"{t['total_saved']:>15,} tokens", 21),
+                ("Overall Compression:    ", f"{t['overall_compression_ratio']:>14.1%}", 28),
+                *([("Space Savings:          ", f"{t['total_saved'] / t['total_before'] * 100:>14.1f}%", 28)]
+                  if t['total_before'] > 0 else []),
+            ]),
             ("💬 CONVERSATION TURNS", 48, [
-                f"║{'':4}Before Compression:     {u['total_before']:>15,} turns{' '*22}║",
-                f"║{'':4}After Compression:      {u['total_after']:>15,} turns{' '*22}║",
-                f"║{'':4}Total Removed:          {u['total_removed']:>15,} turns{' '*22}║",
+                ("Before Compression:     ", f"{u['total_before']:>15,} turns", 22),
+                ("After Compression:      ", f"{u['total_after']:>15,} turns", 22),
+                ("Total Removed:          ", f"{u['total_removed']:>15,} turns", 22),
             ]),
             ("📈 AVERAGES (Compressed Trajectories Only)", 27, [
-                f"║{'':4}Avg Compression Ratio:  {a['avg_compression_ratio']:>14.1%}{' '*28}║",
-                f"║{'':4}Avg Tokens Saved:       {a['avg_tokens_saved_per_compressed']:>14,.0f}{' '*28}║",
-                f"║{'':4}Avg Turns Removed:      {a['avg_turns_removed_per_compressed']:>14.1f}{' '*28}║",
-            ] if compressed > 0 else [f"║{'':4}No trajectories were compressed{' '*38}║"]),
+                ("Avg Compression Ratio:  ", f"{a['avg_compression_ratio']:>14.1%}", 28),
+                ("Avg Tokens Saved:       ", f"{a['avg_tokens_saved_per_compressed']:>14,.0f}", 28),
+                ("Avg Turns Removed:      ", f"{a['avg_turns_removed_per_compressed']:>14.1f}", 28),
+            ] if compressed > 0 else [("No trajectories were compressed", "", 38)]),
             ("🤖 SUMMARIZATION API", 49, [
-                f"║{'':4}API Calls Made:         {z['total_api_calls']:>15,}{' '*27}║",
-                f"║{'':4}Errors:                 {z['total_errors']:>15,}{' '*27}║",
-                f"║{'':4}Success Rate:           {z['success_rate']:>14.1%}{' '*28}║",
+                ("API Calls Made:         ", f"{z['total_api_calls']:>15,}", 27),
+                ("Errors:                 ", f"{z['total_errors']:>15,}", 27),
+                ("Success Rate:           ", f"{z['success_rate']:>14.1%}", 28),
             ]),
             ("⏱️  PROCESSING TIME", 51, [
-                f"║{'':4}Duration:               {time_str:>20}{' '*22}║",
-                f"║{'':4}Throughput:             {total / max(duration, 0.001):>15.1f} traj/sec{' '*18}║",
-                f"║{'':4}Started:                {p['start_time'][:19]:>20}{' '*22}║",
-                f"║{'':4}Finished:               {p['end_time'][:19]:>20}{' '*22}║",
+                ("Duration:               ",
+                 f"{f'{duration/60:.1f} minutes' if duration > 60 else f'{duration:.1f} seconds':>20}", 22),
+                ("Throughput:             ", f"{total / max(duration, 0.001):>15.1f} traj/sec", 18),
+                ("Started:                ", f"{p['start_time'][:19]:>20}", 22),
+                ("Finished:               ", f"{p['end_time'][:19]:>20}", 22),
             ]),
         ]
-        print("\n")
-        print(f"╔{'═'*70}╗")
-        print(f"║{'TRAJECTORY COMPRESSION REPORT':^70}║")
+        rule = '═' * 70
+        print(f"\n\n╔{rule}╗\n║{'TRAJECTORY COMPRESSION REPORT':^70}║")
         for title, pad, rows in sections:
-            print(f"╠{'═'*70}╣")
-            print(f"║{'':2}{title}{' '*pad}║")
-            print(f"║{'─'*70}║")
-            for row in rows:
-                print(row)
-        print(f"╚{'═'*70}╝")
+            print(f"╠{rule}╣\n║  {title}{' ' * pad}║\n║{'─' * 70}║")
+            for label, value, after in rows:
+                print(f"║    {label}{value}{' ' * after}║")
+        print(f"╚{rule}╝")
 
-        ratios = self.aggregate_metrics.compression_ratios
+        ratios, saved = self.aggregate_metrics.compression_ratios, self.aggregate_metrics.tokens_saved_list
         if ratios:
-            saved = self.aggregate_metrics.tokens_saved_list
             print("\n📊 Distribution Summary:")
             print(f"   Compression ratios: min={min(ratios):.2%}, max={max(ratios):.2%}, median={sorted(ratios)[len(ratios)//2]:.2%}")
             print(f"   Tokens saved:       min={min(saved):,}, max={max(saved):,}, median={sorted(saved)[len(saved)//2]:,}")
@@ -823,7 +809,7 @@ def _run_file_mode(input_path: Path, output: Optional[str], compression_config: 
     print(f"   Loaded {total_entries:,} trajectories from {input_path.name}")
     if sample_percent is not None:
         random.seed(seed)
-        entries = random.sample(entries, max(1, int(total_entries * sample_percent / 100)))
+        entries = _sample(entries, sample_percent)
         print(f"   Sampled {len(entries):,} trajectories ({sample_percent}% of {total_entries:,})")
     if dry_run:
         _print_dry_run("📄", f"{len(entries):,} trajectories", output_path)
