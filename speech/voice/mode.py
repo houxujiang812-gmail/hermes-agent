@@ -29,7 +29,7 @@ from agent.memory_provider import spawn_context_thread
 from hermes_constants import apply_secure_dir_policy, get_hermes_home, is_termux as _is_termux_environment
 from hermes_platform.host.runtime import is_wsl
 from hermes_platform.resolver import locate_command
-from speech.portaudio_device import unambiguous_selector
+from speech.portaudio_device import resolve_device
 from speech.transcription import speech_check
 from speech.voice_mode_transcript import _voice_config, is_voice_stop_phrase, is_whisper_hallucination
 
@@ -158,7 +158,7 @@ def _device_selector(key: str) -> int | str | None:
     selector = raw if isinstance(raw, int) else (str(raw).strip() or None)
     if sys.platform == "win32" and isinstance(selector, str):
         with suppress(ImportError, OSError):
-            return unambiguous_selector(_import_audio()[0], selector, key.removesuffix("_device"))
+            return resolve_device(_import_audio()[0], selector, key.removesuffix("_device"))
     return selector
 
 
@@ -188,7 +188,7 @@ def _describe_audio_devices() -> list[str]:
             name = sd.query_devices(selector, kind).get("name") or "?"
         except (ValueError, sd.PortAudioError) as e:  # stale name/index: say so before record time
             name = f"NOT FOUND ({e})"
-        source = f"voice.{kind}_device={selector!r}" if selector is not None else "system default"
+        source = f"voice.{kind}_device={_voice_config().get(f'{kind}_device')!r}" if selector is not None else "system default"
         lines.append(f"Audio {kind}: {name} [{source}]")
     for i, d in enumerate(devices):
         ins, outs = int(d.get("max_input_channels") or 0), int(d.get("max_output_channels") or 0)

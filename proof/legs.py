@@ -28,8 +28,8 @@ def say(*a): print("  >", *a)
 def wav(p):
     with wave.open(p) as w:
         x = np.frombuffer(w.readframes(w.getnframes()), "int16").astype(float); r = w.getframerate()
-    f = np.argmax(np.abs(np.fft.rfft(x))) * r / len(x)
-    say(f"recorded {len(x)/r:.1f}s rate {r} max {abs(x).max():.0f} peak {f:.0f} Hz")
+    x = x[abs(x) > 0] if 0 else x; q = np.abs(np.fft.rfft(x)) ** 2; hz = np.fft.rfftfreq(len(x), 1 / r); f = hz[np.argmax(q)]
+    say(f"in-tune {q[(hz > 430) & (hz < 450)].sum() / q.sum():.0%} recorded {len(x)/r:.1f}s rate {r} max {abs(x).max():.0f} peak {f:.0f} Hz")
 import speech.voice.mode as vm
 import speech.wake_word.listener as ww
 assert Path(vm.__file__).is_relative_to(os.environ["PYTHONPATH"]), vm.__file__
@@ -52,13 +52,14 @@ try:
         import logging; logging.basicConfig(level=logging.DEBUG)
         vm._sd_play_blocking(sd, (np.sin(np.arange(12000) * .1) * 8000).astype("int16"), 24000, timeout=3); say("played")
     else:
-        peaks = []
+        peaks = []; frames = []
         class E:
             frame_length = 1280
-            def process(self, f): peaks.append((len(f), int(abs(f).max()))); return False
+            def process(self, f): frames.append(np.array(f)); peaks.append((len(f), int(abs(f).max()))); return False
             def reset(self): pass
             def close(self): pass
         d = ww.WakeWordDetector(E(), lambda: None, input_device=ww._input_device(ww.load_wake_word_config())); d.start(); time.sleep(7); det = d.input_device_details; d.stop()
-        say(f"wake frames {len(peaks)} of {set(n for n, _ in peaks)} max {max((p for _, p in peaks), default=None)} hostapi {det.get('hostapi')}")
+        x = np.concatenate(frames[:2000]).astype(float); q = np.abs(np.fft.rfft(x)) ** 2; hz = np.fft.rfftfreq(len(x), 1 / 16000)
+        say(f"in-tune {q[(hz > 430) & (hz < 450)].sum() / max(q.sum(), 1):.0%} wake frames {len(peaks)} of {set(n for n, _ in peaks)} max {max((p for _, p in peaks), default=None)} hostapi {det.get('hostapi')}")
 except Exception as e:
     say(type(e).__name__, str(e).replace("\n", " / ")[:300])

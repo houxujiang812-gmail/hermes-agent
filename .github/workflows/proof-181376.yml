@@ -48,7 +48,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          uv pip install --python "$(command -v python)" pycaw
+          python -m ensurepip || true
+          python -m pip install --target "$RUNNER_TEMP/pycaw" pycaw || uv pip install --target "$(cygpath -w "$RUNNER_TEMP/pycaw")" pycaw
+          export PYTHONPATH="$(cygpath -w "$RUNNER_TEMP/pycaw")"
           python proof/rename.py "USB Mic"
           net stop audiosrv //y; net stop AudioEndpointBuilder //y; net start AudioEndpointBuilder; net start audiosrv; sleep 5
       - name: raw sounddevice, short name
@@ -63,7 +65,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          python proof/rename.py "麦克风"
+          PYTHONPATH="$(cygpath -w "$RUNNER_TEMP/pycaw")" python proof/rename.py "麦克风"
           net stop audiosrv //y; net stop AudioEndpointBuilder //y; net start AudioEndpointBuilder; net start audiosrv; sleep 5
           python proof/raw.py "麦克风 (VB-Audio Virtual Cable)"
           python proof/legs.py "麦克风 (VB-Audio Virtual Cable)" ../t-main ../t-pr .

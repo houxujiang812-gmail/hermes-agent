@@ -33,7 +33,8 @@ def rec(i, rate, ch, extra, mode):
         x = np.concatenate(got)
     y = x[:, 0].astype(float)[len(x) // 3:]
     f = np.argmax(np.abs(np.fft.rfft(y * np.hanning(len(y))))) * rate / len(y)
-    return f"{len(x)} frames rms {np.sqrt((y ** 2).mean()):.0f} peak {f:.0f} Hz"
+    p = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2; hz = np.fft.rfftfreq(len(y), 1 / rate)
+    return f"{len(x)} frames in-tune {p[(hz > 430) & (hz < 450)].sum() / max(p.sum(), 1):.0%} rms {np.sqrt((y ** 2).mean()):.0f} peak {f:.0f} Hz"
 try:
     for i, d in enumerate(sd.query_devices()):
         api = sd.query_hostapis(d["hostapi"])["name"]
@@ -41,10 +42,10 @@ try:
         native = round(d["default_samplerate"])
         for rate in dict.fromkeys((16000, native)):
             for extra in ([None, sd.WasapiSettings(auto_convert=True)] if "WASAPI" in api else [None]):
-                for mode in ("blocking", "callback"):
+                for mode, ch in (("blocking", 1), ("callback", 1), ("blocking", 2)):
                     t = time.time()
-                    try: r = rec(i, rate, 1, extra, mode)
+                    try: r = rec(i, rate, ch, extra, mode)
                     except Exception as e: r = f"FAIL {type(e).__name__}: {str(e)[:160]}"
-                    print(f"RECORD [{i}] {api} rate {rate}{' native' if rate == native else ''}{' auto_convert' if extra else ''} {mode}: {r} ({time.time()-t:.1f}s)", flush=True)
+                    print(f"RECORD [{i}] {api} rate {rate}{' native' if rate == native else ''}{' auto_convert' if extra else ''} {mode} ch{ch}: {r} ({time.time()-t:.1f}s)", flush=True)
 finally:
     tone.kill()

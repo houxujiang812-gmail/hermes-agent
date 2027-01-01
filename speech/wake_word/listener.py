@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Optional
 
 # The engine classes are re-exported on purpose: _build_engine resolves the
 # _PROVIDERS names on THIS module so a test (or plugin) can swap one engine.
-from speech.portaudio_device import unambiguous_selector
+from speech.portaudio_device import resolve_device
 from speech.wake_word.engines import (
     _Engine,
     _OpenWakeWordEngine,
@@ -216,7 +216,7 @@ def _describe_input_device(selector: int | str | None, sd=None) -> dict[str, Any
     details: dict[str, Any] = {"selector": selector}
     try:
         sd = sd or _import_audio()[0]
-        info = sd.query_devices(unambiguous_selector(sd, selector, "input"), "input")
+        info = sd.query_devices(resolve_device(sd, selector, "input"), "input")
     except Exception as e:
         details["error"] = str(e)
         return details
@@ -614,7 +614,7 @@ class WakeWordDetector:
                     self.input_device, details.get("hostapi") or "unknown",
                     details.get("default_samplerate") or "unknown", cap.rate, SAMPLE_RATE)
         try:
-            cap.stream = sd.InputStream(device=unambiguous_selector(sd, self.input_device, "input"),
+            cap.stream = sd.InputStream(device=resolve_device(sd, self.input_device, "input"),
                                         samplerate=cap.rate, channels=1, dtype="int16", blocksize=cap.frame_length)
             cap.stream.start()
         except Exception as e:

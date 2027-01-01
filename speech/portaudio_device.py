@@ -1,37 +1,37 @@
-"""One PortAudio device for a configured name.
+"""Find the PortAudio device a configured name means on Windows.
 
-Windows lists each device once per audio system (MME, DirectSound, WASAPI, WDM-KS), all under the
-same name, so sounddevice refuses a name it would accept elsewhere: "Multiple input devices found".
+Windows lists each device once per audio system (MME, DirectSound, WASAPI, WDM-KS), so sounddevice
+refuses the plain name of a microphone: "Multiple input devices found".
 """
 
 from contextlib import suppress
 import sys
 from typing import Any
 
-# DirectSound and MME convert to the rate and channel count asked for.
-_HOST_APIS = ("Windows DirectSound", "MME", "Windows WASAPI")
+_MME_NAME_LENGTH = 31  # MME cuts device names here
 
 
-def unambiguous_selector(sd: Any, selector: int | str | None, kind: str) -> int | str | None:
-    """*selector*, with the audio system added when Windows lists the named device under several.
+def resolve_device(sd: Any, selector: int | str | None, kind: str) -> int | str | None:
+    """The index of the one device *selector* names, when Windows lists it several times.
 
-    Anything sounddevice already resolves, and a name that fits no device or several different
-    ones, comes back unchanged, so sounddevice's own error still reaches the user.
+    What sounddevice resolves itself comes back unchanged, and so does a name that fits no device
+    or several different ones: sounddevice then reports it.
     """
     if sys.platform != "win32" or not isinstance(selector, str):
         return selector
 
-    def find(query: str) -> Any:
+    def find(query: str) -> Any:  # sounddevice matches the words against "<device>, <audio system>"
         with suppress(ValueError):
             return sd.query_devices(query, kind)
 
     if find(selector):
         return selector
-    for api in _HOST_APIS:
-        if find(part := f"{selector} {api}"):  # sounddevice matches words in "<device>, <audio system>"
-            return part
-        # Two devices contain the name: the one called exactly that.
-        exact = find(whole := f"{selector}, {api}")
-        if exact and exact["name"].lower() == selector.lower():
-            return whole
-    return selector
+    # WASAPI has every device once, under its whole name: it says which device is meant.
+    device = find(f"{selector} WASAPI")
+    if not device:  # several contain the name: only the one called exactly that
+        device = find(f"{selector}, Windows WASAPI")
+        if not device or device["name"].lower() != selector.lower():
+            return selector
+    # Open it through MME, like the system default. Blocking reads (barge-in, wake word) return
+    # silence through DirectSound and scrambled sound through WASAPI.
+    return (find(f"{device['name'][:_MME_NAME_LENGTH]}, MME") or device)["index"]
