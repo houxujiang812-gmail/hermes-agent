@@ -8,6 +8,8 @@ jobs:
   mic:
     runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
@@ -42,10 +44,13 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/pw" && cp proof/labels.mjs "$RUNNER_TEMP/pw/" && cd "$RUNNER_TEMP/pw"
           npm init -y >/dev/null && npm i playwright-core >/dev/null && node labels.mjs
-      - name: rename endpoint to a short name
+      - name: rename to a short name
         if: ${{ !cancelled() }}
-        shell: pwsh
-        run: ./proof/rename.ps1 "USB Mic"
+        shell: bash
+        run: |
+          uv pip install --python "$(command -v python)" pycaw
+          python proof/rename.py "USB Mic"
+          net stop audiosrv //y; net stop AudioEndpointBuilder //y; net start AudioEndpointBuilder; net start audiosrv; sleep 5
       - name: raw sounddevice, short name
         if: ${{ !cancelled() }}
         shell: bash
@@ -54,3 +59,11 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: python proof/legs.py "USB Mic (VB-Audio Virtual Cable)" ../t-main ../t-pr .
+      - name: chinese name
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python proof/rename.py "麦克风"
+          net stop audiosrv //y; net stop AudioEndpointBuilder //y; net start AudioEndpointBuilder; net start audiosrv; sleep 5
+          python proof/raw.py "麦克风 (VB-Audio Virtual Cable)"
+          python proof/legs.py "麦克风 (VB-Audio Virtual Cable)" ../t-main ../t-pr .

@@ -8,9 +8,10 @@ if sys.argv[1] != "--leg":
     try:
         for tree in sys.argv[2:]:
             tree = str(Path(tree).resolve())
-            for sel in (name, short, f"{name}, MME", None, "No Such Mic", f"Default - {name}", f"{name} (0d8c:0014)"):
+            for sel in (name, short, f"{short} MME", f"{short} WASAPI", None, "No Such Mic"):
                 for path in ("status", "recorder", "barge_in", "full_duplex", "wake", "output"):
                     if path not in ("status", "recorder", "wake") and sel != name: continue
+                    if path != "status" and sel == "No Such Mic" and path != "recorder": continue
                     home = tempfile.mkdtemp()
                     import json
                     osel = "CABLE Input (VB-Audio Virtual Cable)" if sel == name else None

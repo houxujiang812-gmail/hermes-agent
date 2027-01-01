@@ -8,6 +8,10 @@ Get-ChildItem $d -Filter *.cat | ForEach-Object {
   $c = (Get-AuthenticodeSignature $_.FullName).SignerCertificate
   if ($c) { $f = "$d\$($_.BaseName).cer"; [IO.File]::WriteAllBytes($f, $c.Export('Cert')); certutil -addstore -f TrustedPublisher $f | Out-Null; Write-Host "trusted $($c.Subject)" }
 }
+foreach ($h in 'HKLM:','HKCU:') { foreach ($sub in '','\NonPackaged') {
+  $k="$h\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone$sub"
+  if (-not (Test-Path $k)) { New-Item -Force $k | Out-Null }
+  Write-Host 'consent was' $h $sub (Get-ItemProperty $k).Value; Set-ItemProperty $k Value Allow } }
 Set-Service Audiosrv -StartupType Automatic; Start-Service AudioEndpointBuilder; Start-Service Audiosrv
 $p = Start-Process "$d\VBCABLE_Setup_x64.exe" -ArgumentList '-i','-h' -WorkingDirectory $d -PassThru
 if (-not $p.WaitForExit(120000)) { Write-Host 'setup still running after 120 s'; $p.Kill() } else { Write-Host "setup exit $($p.ExitCode)" }
