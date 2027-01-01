@@ -1,0 +1,56 @@
+name: proof 181376 windows mic name (temporary)
+on:
+  push:
+    branches: ['proof/181376-win']
+permissions:
+  contents: read
+jobs:
+  mic:
+    runs-on: blacksmith-16vcpu-windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/setup-pm
+        with:
+          extras: '["audio-io"]'
+          test-environment: 'true'
+          prune-python-cache: true
+      - name: virtual audio device
+        shell: pwsh
+        run: ./proof/install_cable.ps1
+      - name: trees
+        shell: bash
+        run: |
+          set -eux
+          git fetch --depth 1 origin a0a2b9da458059bb66b8b3a945bb40d2fbf3a798 c7b353c8e2cde983ad2bec9932ad0a3f3a81708f || git fetch --depth 1 origin refs/pull/181376/head
+          git worktree add --detach ../t-main a0a2b9da458059bb66b8b3a945bb40d2fbf3a798
+          git worktree add --detach ../t-pr c7b353c8e2cde983ad2bec9932ad0a3f3a81708f
+      - name: raw sounddevice, long name
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python proof/raw.py "CABLE Output (VB-Audio Virtual Cable)"
+      - name: hermes, long name
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python proof/legs.py "CABLE Output (VB-Audio Virtual Cable)" ../t-main ../t-pr .
+      - name: browser labels
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw" && cp proof/labels.mjs "$RUNNER_TEMP/pw/" && cd "$RUNNER_TEMP/pw"
+          npm init -y >/dev/null && npm i playwright-core >/dev/null && node labels.mjs
+      - name: rename endpoint to a short name
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./proof/rename.ps1 "USB Mic"
+      - name: raw sounddevice, short name
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python proof/raw.py "USB Mic (VB-Audio Virtual Cable)"
+      - name: hermes, short name
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python proof/legs.py "USB Mic (VB-Audio Virtual Cable)" ../t-main ../t-pr .

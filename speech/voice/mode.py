@@ -29,6 +29,7 @@ from agent.memory_provider import spawn_context_thread
 from hermes_constants import apply_secure_dir_policy, get_hermes_home, is_termux as _is_termux_environment
 from hermes_platform.host.runtime import is_wsl
 from hermes_platform.resolver import locate_command
+from speech.portaudio_device import unambiguous_selector
 from speech.transcription import speech_check
 from speech.voice_mode_transcript import _voice_config, is_voice_stop_phrase, is_whisper_hallucination
 
@@ -154,7 +155,11 @@ def _device_selector(key: str) -> int | str | None:
     raw = _voice_config().get(key)
     if isinstance(raw, bool) or raw is None:
         return None
-    return raw if isinstance(raw, int) else (str(raw).strip() or None)
+    selector = raw if isinstance(raw, int) else (str(raw).strip() or None)
+    if sys.platform == "win32" and isinstance(selector, str):
+        with suppress(ImportError, OSError):
+            return unambiguous_selector(_import_audio()[0], selector, key.removesuffix("_device"))
+    return selector
 
 
 def _input_device() -> int | str | None:
