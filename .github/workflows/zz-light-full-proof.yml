@@ -1,0 +1,301 @@
+name: TEMPORARY Hermes Light proof
+on:
+  push:
+    branches: ['proof/light-full']
+permissions:
+  contents: read
+jobs:
+  full:
+    name: full ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15, arch: arm64 }
+          - { target: win32-x64, runner: windows-2025, arch: x64 }
+          - { target: win32-arm64, runner: windows-latest-32-arm-core, arch: arm64 }
+          - { target: linux-x64, runner: blacksmith-8vcpu-ubuntu-2404, arch: x64 }
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      PYTHONUTF8: '1'
+      TAG: canary.20270102T000000Z-v1.1.4
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Tools
+        id: tools
+        timeout-minutes: 30
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          cache: false
+          cache-node: false
+          extras: '[]'
+          test-environment: true
+          cache-python: true
+          save-python-cache: false
+          python-cache-contents: ${{ matrix.target == 'win32-arm64' && 'built' || 'lock' }}
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq -o Acquire::Retries=5
+          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends fuse3 libfuse2t64 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils \
+            libatspi2.0-0 libdrm2 libgbm1 libasound2t64 libsecret-1-0 libatomic1 libcurl4 dbus-x11 xvfb openbox
+      - name: Build full Desktop
+        shell: bash
+        timeout-minutes: 90
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          "$py" scripts/bundles/desktop.py --commit "$(git rev-parse HEAD)" --variant bundled
+          ls -la apps/desktop/release; df -h
+      - name: Driver dependencies
+        shell: bash
+        timeout-minutes: 15
+        run: just js-install-tests
+      - name: Smoke on macOS
+        if: runner.os == 'macOS'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          OUT=$RUNNER_TEMP/light-proof/out; WORK=$RUNNER_TEMP/light-proof/work; mkdir -p "$OUT" "$WORK"; repo=$PWD; OUT=$(cd "$OUT" && pwd); WORK=$(cd "$WORK" && pwd)
+          mkdir "$WORK/install"; ditto -x -k apps/desktop/release/*.zip "$WORK/install"
+          app=$(ls -d "$WORK/install"/*.app)
+          exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
+          cd "$WORK"
+          node "$repo/tests/install/e2e-assets/light-smoke.ts" --exe "$exe" --hermes "$app/Contents/Resources/agent-payload/bin/hermes" --work "$WORK" --out "$OUT" --expect-commit "$(git -C "$repo" rev-parse HEAD)"
+          cat "$OUT/light-device-tools.txt"
+          find "$WORK" -path '*device-tools/*' -type f -perm -u+x | while read -r f; do
+            if file -b "$f" | grep -q Mach-O; then codesign --verify --strict "$f" 2>/dev/null && echo signed || echo "unsigned $f"; fi; done | sort | uniq -c | sort -rn | head -5
+          rm -rf "$WORK/install"
+      - name: Smoke on Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        shell: bash
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          base=$RUNNER_TEMP/light-proof; mkdir -p "$base"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          art=$(ls "$PWD"/apps/desktop/release/*.AppImage)
+          xvfb-run -a dbus-run-session -- bash tests/install/linux-bundle-smoke.sh --artifact "$art" --arch x64 --commit "$(git rev-parse HEAD)" \
+            --variant bundled --work "$base/work" --out "$base/out"
+          cat "$base/out/light-device-tools.txt"
+      - name: Sign for this machine and smoke the installed package
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        shell: powershell
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse HEAD).Trim()
+          $msix = (Get-ChildItem apps/desktop/release/HermesBundled-*-win-*.msix | Select-Object -First 1).FullName
+          $pub = (node tests/install/e2e-assets/bundle-smoke-metadata.mjs identity --commit $sha --variant bundled | ConvertFrom-Json).publisher
+          Write-Host "package $msix publisher $pub"
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName proof `
+            -CertStoreLocation Cert:\LocalMachine\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\proof.cer" | Out-Null
+          foreach ($store in 'Root', 'TrustedPeople') { Import-Certificate -FilePath "$env:RUNNER_TEMP\proof.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null }
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd SHA256 /sm /s My /sha1 $cert.Thumbprint $msix
+          if ($LASTEXITCODE) { throw 'signtool failed' }
+          $base = Join-Path $env:RUNNER_TEMP 'light-proof'
+          New-Item -ItemType Directory -Force $base | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/windows-bundle-smoke.ps1 -Artifact $msix -Arch ${{ matrix.arch }} -Commit $sha -Variant bundled -Python $env:PY -Work "$base\work" -Out "$base\out"
+          $code = $LASTEXITCODE
+          Get-Content "$base\out\light-device-tools.txt" -ErrorAction SilentlyContinue
+          Get-Content "$base\out\native-install-error.txt" -ErrorAction SilentlyContinue
+          exit $code
+      - name: Free the disk
+        if: '!cancelled()'
+        shell: bash
+        run: rm -rf apps/desktop/release; df -h
+      - name: Add, start, update, repair and remove a real agent
+        if: '!cancelled()'
+        shell: bash
+        timeout-minutes: 60
+        env:
+          HERMES_LIGHT_AGENT_PYTHON: ${{ steps.tools.outputs.python-path }}
+          HERMES_LIGHT_AGENT_LOGIN: '1'
+        run: |
+          native() { if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$1"; else printf %s "$1"; fi; }
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+          fi
+          work="$(cd .. && pwd)/agent-proof"; mkdir -p "$work"
+          export HERMES_LIGHT_AGENT_WORK="$(native "$work")"
+          export HERMES_LIGHT_AGENT_PAYLOAD="$(native "$PWD/apps/desktop/build/agent-payload")"
+          cd apps/desktop
+          pnpm exec vitest run --project electron electron/local-agent/real-agent.test.ts
+      - name: Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/light-proof/out
+            ${{ runner.temp }}/agent-smoke/out
+          if-no-files-found: warn
+          retention-days: 7
+
+  light:
+    name: light ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15, arch: arm64 }
+          - { target: win32-x64, runner: windows-2025, arch: x64 }
+          - { target: win32-arm64, runner: windows-latest-32-arm-core, arch: arm64 }
+          - { target: linux-x64, runner: blacksmith-8vcpu-ubuntu-2404, arch: x64 }
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      PYTHONUTF8: '1'
+      TAG: canary.20270102T000000Z-v1.1.4
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Tools
+        id: tools
+        timeout-minutes: 30
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          cache: false
+          cache-node: false
+          extras: '[]'
+          test-environment: true
+          cache-python: true
+          save-python-cache: false
+          python-cache-contents: ${{ matrix.target == 'win32-arm64' && 'built' || 'lock' }}
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq -o Acquire::Retries=5
+          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends fuse3 libfuse2t64 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils \
+            libatspi2.0-0 libdrm2 libgbm1 libasound2t64 libsecret-1-0 libatomic1 libcurl4 dbus-x11 xvfb openbox
+      - name: Build full Desktop and Light from one canary tag
+        shell: bash
+        timeout-minutes: 100
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          git tag "$TAG"
+          "$py" scripts/bundles/desktop.py --tag "$TAG" --variant bundled
+          mkdir -p ../keep; mv apps/desktop/build/agent-payload ../keep/; rm -rf apps/desktop/release
+          "$py" scripts/bundles/desktop.py --tag "$TAG" --variant light
+          ls -la apps/desktop/release; df -h
+      - name: Driver dependencies
+        shell: bash
+        timeout-minutes: 15
+        run: just js-install-tests
+      - name: Pack the agent as a release does
+        shell: bash
+        timeout-minutes: 30
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          native() { if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$1"; else printf %s "$1"; fi; }
+          rel="$RUNNER_TEMP/agent-smoke/rel/releases/tag/$TAG"; mkdir -p "$rel"
+          PYTHONPATH="$(native "$PWD")" "$PY" -m scripts.releases.local_agent pack --payload "$(native "$(cd ../keep && pwd)/agent-payload")" --out "$(native "$rel")" \
+            --tag "$TAG" --commit "$(git rev-parse HEAD)" --target ${{ matrix.target }}
+          mv "$rel/staged-hermes-agent-${{ matrix.target }}.json" "$rel/hermes-agent-${{ matrix.target }}.json"
+          rm -rf ../keep; ls -la "$rel"
+      - name: Smoke on macOS
+        if: runner.os == 'macOS'
+        timeout-minutes: 20
+        shell: bash
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          OUT=$RUNNER_TEMP/light-proof/out; WORK=$RUNNER_TEMP/light-proof/work; mkdir -p "$OUT" "$WORK"; repo=$PWD; OUT=$(cd "$OUT" && pwd); WORK=$(cd "$WORK" && pwd)
+          mkdir "$WORK/install"; ditto -x -k apps/desktop/release/*.zip "$WORK/install"
+          app=$(ls -d "$WORK/install"/*.app)
+          exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
+          cd "$WORK"
+          node "$repo/tests/install/e2e-assets/light-smoke.ts" --exe "$exe" --python "$PY" --work "$WORK" --out "$OUT" --expect-commit "$(git -C "$repo" rev-parse HEAD)"
+          cat "$OUT/light-device-tools.txt"
+      - name: Smoke on Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        shell: bash
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          base=$RUNNER_TEMP/light-proof; mkdir -p "$base"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          art=$(ls "$PWD"/apps/desktop/release/*.AppImage)
+          xvfb-run -a dbus-run-session -- bash tests/install/linux-bundle-smoke.sh --artifact "$art" --arch x64 --commit "$(git rev-parse HEAD)" --tag "$TAG" \
+            --variant light --python "$PY" --work "$base/work" --out "$base/out"
+          cat "$base/out/light-device-tools.txt"
+          sudo apt-get remove -y -qq libatomic1 >/dev/null
+          if ls /lib/x86_64-linux-gnu/libatomic.so.1 2>/dev/null; then echo "still there"; exit 1; fi
+          n=$(ls -d "$PWD"/apps/desktop/build/device-tools/node-*/bin/node)
+          env -i PATH=/usr/bin:/bin "$n" -p '"no libatomic: node " + process.version'
+      - name: Sign for this machine and smoke the installed package
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        shell: powershell
+        env: { PY: '${{ steps.tools.outputs.python-path }}' }
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse HEAD).Trim()
+          $msix = (Get-ChildItem apps/desktop/release/HermesLight-*-win-*.msix | Select-Object -First 1).FullName
+          $pub = (node tests/install/e2e-assets/bundle-smoke-metadata.mjs identity --tag $env:TAG --commit $sha --variant light | ConvertFrom-Json).publisher
+          Write-Host "package $msix publisher $pub"
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName proof `
+            -CertStoreLocation Cert:\LocalMachine\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\proof.cer" | Out-Null
+          foreach ($store in 'Root', 'TrustedPeople') { Import-Certificate -FilePath "$env:RUNNER_TEMP\proof.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null }
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd SHA256 /sm /s My /sha1 $cert.Thumbprint $msix
+          if ($LASTEXITCODE) { throw 'signtool failed' }
+          $base = Join-Path $env:RUNNER_TEMP 'light-proof'
+          New-Item -ItemType Directory -Force $base | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/windows-bundle-smoke.ps1 -Artifact $msix -Arch ${{ matrix.arch }} -Commit $sha -Tag $env:TAG -Variant light -Python $env:PY -Work "$base\work" -Out "$base\out"
+          $code = $LASTEXITCODE
+          Get-Content "$base\out\light-device-tools.txt" -ErrorAction SilentlyContinue
+          Get-Content "$base\out\native-install-error.txt" -ErrorAction SilentlyContinue
+          exit $code
+      - name: Add the agent from inside Light
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          base=$RUNNER_TEMP/agent-smoke; mkdir -p "$base/work" "$base/out" "$base/app"; base=$(cd "$base" && pwd); repo=$PWD
+          if [ "$RUNNER_OS" = macOS ]; then
+            ditto -x -k apps/desktop/release/*.zip "$base/app"; app=$(ls -d "$base/app"/*.app)
+            exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"; run=()
+          else
+            exe=$(ls "$PWD"/apps/desktop/release/*.AppImage); run=(xvfb-run -a dbus-run-session --)
+          fi
+          cd "$base/work"
+          "${run[@]}" node "$repo/tests/install/e2e-assets/light-agent-smoke.ts" --exe "$exe" --releases "$base/rel" --work "$base/work" --out "$base/out" --expect-commit "$(git -C "$repo" rev-parse HEAD)"
+      - name: Add the agent from inside the installed Light package
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 60
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse HEAD).Trim()
+          $msix = (Get-ChildItem apps/desktop/release/HermesLight-*-win-*.msix | Select-Object -First 1).FullName
+          Add-AppxPackage -Path $msix
+          $pkg = Get-AppxPackage | Where-Object { $_.Name -like '*HermesLight*' } | Select-Object -First 1
+          $app = (Get-AppxPackageManifest -Package $pkg.PackageFullName).Package.Applications.Application | Select-Object -First 1
+          $base = Join-Path $env:RUNNER_TEMP 'agent-smoke'
+          New-Item -ItemType Directory -Force "$base\work", "$base\out" | Out-Null
+          $repo = (Get-Location).Path; Set-Location "$base\work"
+          $ErrorActionPreference = 'Continue'
+          node "$repo\tests\install\e2e-assets\light-agent-smoke.ts" --exe (Join-Path $pkg.InstallLocation $app.Executable) --releases "$base\rel" --work "$base\work" --out "$base\out" --expect-commit $sha
+          exit $LASTEXITCODE
+      - name: Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: light-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/light-proof/out
+            ${{ runner.temp }}/agent-smoke/out
+          if-no-files-found: warn
+          retention-days: 7
